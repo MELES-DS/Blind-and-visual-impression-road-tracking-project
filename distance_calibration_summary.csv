@@ -1,0 +1,4 @@
+class,examples,mean_absolute_error_m,median_absolute_error_percent,mean_bias_m,median_measured_to_predicted_ratio
+obstacle,1,4.9,163.33,4.9,0.38
+person,1,3.6,72.0,3.6,0.58
+pithole,1,5.9,147.5,5.9,0.4

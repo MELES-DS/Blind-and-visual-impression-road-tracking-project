@@ -1,0 +1,10 @@
+images/ 
+labels/ 
+annotations/ 
+splits/ 
+training_runs/ 
+evaluation_runs/ 
+*.cache 
+*.pt 
+*.log 
+tools/Depth-Anything-V2/ 

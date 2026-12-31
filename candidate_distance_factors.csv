@@ -1,0 +1,4 @@
+class,samples,candidate_factor,status
+obstacle,1,,not enough samples
+person,1,,not enough samples
+pithole,1,,not enough samples

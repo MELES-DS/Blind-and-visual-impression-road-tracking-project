@@ -1,0 +1,22 @@
+path: E:/my projects/image project/Annotated  image datasets extracted and merged
+train: splits/train_focus_classes.txt
+val: splits/val.txt
+test: splits/test.txt
+names:
+  0: bicycle
+  1: bridge
+  2: building
+  3: cable
+  4: car
+  5: curve
+  6: damaged_road
+  7: fence
+  8: obstacle
+  9: person
+  10: pile of stones
+  11: pit
+  12: pithole
+  13: pole
+  14: stairs
+  15: step
+  16: water and mud
