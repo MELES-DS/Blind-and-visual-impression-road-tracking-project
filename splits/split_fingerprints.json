@@ -1,0 +1,9 @@
+{
+  "splits\\train.json": "dfbaed057982ca91851c318713afc5e0b56cbfcb60d0fea5cedc9cb2e9a817a2",
+  "splits\\val.json": "c2bd1422a1178700aa684917f22a325d48cea648b8115b9745c93170bd5e95db",
+  "splits\\test.json": "dd5c5bf98afa86d1267191fd3fb5c2191c949717bf8b431767af2d3f4ad9d322",
+  "splits\\train.txt": "2151276b69079bc617f966ae2edf290492e12e62ae713e1bc2b3c8dcd7ac3bc4",
+  "splits\\val.txt": "d3e6736561162fbce1e9d94ee08ff0f5917f15f76779f0ca874711c8de680ea5",
+  "splits\\test.txt": "0b8fe070c99ba9cb26dffde32fb5e7f65a779488385c17e1e9550738fd7a5345",
+  "road_segmentation.yaml": "9cc43531f20ef75eedd2a3bfe6c2f83e824f83ebb025c7950c85f9d0f57fd8dc"
+}

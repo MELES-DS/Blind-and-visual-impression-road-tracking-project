@@ -1,5 +1,5 @@
 from pathlib import Path
-from threading import Lock, Thread, local
+from threading import Event, Lock, Thread, local
 from time import monotonic
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -27,7 +27,7 @@ try:
 except ValueError:
     TORCH_THREADS = 0
 if TORCH_THREADS <= 0:
-    TORCH_THREADS = 1  # Conservative CPU default; override with ROAD_HAZARD_THREADS.
+    TORCH_THREADS = _CORES if _CORES <= 2 else max(2, min(6, _CORES // 2))
 torch.set_num_threads(TORCH_THREADS)
 try:
     torch.set_num_interop_threads(1)
@@ -474,7 +474,7 @@ QUALITY_IMGSZ = {
 DEFAULT_QUALITY = "auto"
 # "auto": the server picks the largest size that keeps one frame near this many seconds.
 AUTO_TARGET_S = 0.06 if USE_HALF else 0.12
-AUTO_SIZES = list(range(416 if USE_HALF else 320, IMAGE_IMGSZ + 1, 32))   # never so small that objects are missed
+AUTO_SIZES = list(range(416 if USE_HALF else 384, IMAGE_IMGSZ + 1, 32))   # never so small that objects are missed
 if USE_OPENVINO:    # an exported model has one fixed size
     IMAGE_IMGSZ = OPENVINO_IMGSZ
     QUALITY_IMGSZ = {key: OPENVINO_IMGSZ for key in QUALITY_IMGSZ}
@@ -528,15 +528,14 @@ def source_generation(source_id):
 _THREAD_STATE = local()
 
 
-def predict_objects(model, frame_bgr, imgsz, conf, id_offset=0, thread_count=None):
+def predict_objects(model, frame_bgr, imgsz, conf, id_offset=0):
     """Run one model; return plain lists (boxes, confidences, class ids, polygons, names)."""
-    # PyTorch's CPU thread setting can affect other requests. Set it while
-    # holding the same lock used for inference, including manual benchmarks.
-    desired = TORCH_THREADS if thread_count is None else int(thread_count)
+    # torch's thread count is per calling thread; the HTTP handler threads would
+    # otherwise ignore the setting made in the main thread.
+    if getattr(_THREAD_STATE, "threads", None) != TORCH_THREADS:
+        torch.set_num_threads(TORCH_THREADS)
+        _THREAD_STATE.threads = TORCH_THREADS
     with INFERENCE_LOCK:
-        if INFERENCE_DEVICE == "cpu" and (getattr(_THREAD_STATE, "threads", None) != desired or torch.get_num_threads() != desired):
-            torch.set_num_threads(desired)
-            _THREAD_STATE.threads = desired
         result = model.predict(
             frame_bgr,
             imgsz=int(imgsz),
@@ -733,6 +732,146 @@ def tune_cpu_threads():
         diag_error("tuning", str(error))
 
 
+TRACK_SIDE = 224          # motion is measured on a small grey copy of each frame
+TRACK_MAX_AGE_S = 3.0     # tracked masks are hidden if the detector has not confirmed them for this long
+
+
+def track_gray(frame_bgr):
+    """Small grey copy of a frame, and its scale relative to the frame."""
+    height, width = frame_bgr.shape[:2]
+    scale = min(1.0, TRACK_SIDE / float(max(height, width)))
+    gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+    if scale < 1.0:
+        gray = cv2.resize(gray, (max(1, round(width * scale)), max(1, round(height * scale))),
+                          interpolation=cv2.INTER_AREA)
+    return gray, scale
+
+
+_LK_PARAMS = dict(
+    winSize=(21, 21), maxLevel=3,
+    criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 12, 0.03),
+)
+
+
+def _feature_points(gray, poly_small, limit=30):
+    """Points inside an object that can be followed from frame to frame."""
+    mask = np.zeros(gray.shape[:2], dtype=np.uint8)
+    cv2.fillPoly(mask, [np.round(poly_small).astype(np.int32)], 255)
+    points = cv2.goodFeaturesToTrack(gray, limit, 0.01, 3, mask=mask)
+    if points is None or len(points) < 3:
+        # Plain surfaces: follow the outline itself.
+        step = max(1, len(poly_small) // 16)
+        points = poly_small[::step].astype(np.float32).reshape(-1, 1, 2)
+    return points.astype(np.float32)
+
+
+class MotionTracker:
+    """Moves the latest detections along with the picture between two detector runs,
+    so masks and labels keep up with a video or camera that plays faster than the
+    model can analyse (every frame is followed; the model refreshes the masks in the
+    background)."""
+
+    def __init__(self):
+        self.lock = Lock()
+        self._clear("")
+
+    def _clear(self, source):
+        self.source = source
+        self.meta, self.states, self.rows = [], [], []
+        self.gray, self.frame_id, self.scale, self.size = None, -1, 1.0, (0, 0)
+        self.imgsz, self.det_ms, self.boosted, self.det_time = 0, 0, False, 0.0
+
+    def reset(self, source):
+        with self.lock:
+            self._clear(source)
+
+    @staticmethod
+    def _move_states(states, prev, cur, scale, size):
+        width, height = size
+        for state in states:
+            feats = state["feats"]
+            if feats is None or len(feats) < 1:
+                continue
+            nxt, ok, _ = cv2.calcOpticalFlowPyrLK(prev, cur, feats, None, **_LK_PARAMS)
+            ok = ok.reshape(-1) == 1
+            if int(ok.sum()) < 2:
+                continue
+            a = feats[ok].reshape(-1, 2)
+            b = nxt[ok].reshape(-1, 2)
+            matrix = None
+            if len(a) >= 4:
+                matrix, inliers = cv2.estimateAffinePartial2D(
+                    a, b, method=cv2.RANSAC, ransacReprojThreshold=1.5)
+                if matrix is not None:
+                    factor = float(np.hypot(matrix[0, 0], matrix[1, 0]))
+                    if not 0.85 <= factor <= 1.18:
+                        matrix = None
+                    elif inliers is not None and int(inliers.sum()) >= 3:
+                        keep = inliers.reshape(-1) == 1
+                        a, b = a[keep], b[keep]
+            if matrix is None:
+                shift = np.median(b - a, axis=0)
+                matrix = np.array([[1, 0, shift[0]], [0, 1, shift[1]]], dtype=np.float64)
+            linear, offset = matrix[:, :2], matrix[:, 2]
+            poly = state["poly"] @ linear.T + offset / scale
+            poly[:, 0] = np.clip(poly[:, 0], 0, width - 1)
+            poly[:, 1] = np.clip(poly[:, 1], 0, height - 1)
+            state["poly"] = poly.astype(np.float32)
+            state["feats"] = b.reshape(-1, 1, 2).astype(np.float32)
+            if len(b) < 10:      # top up the followed points inside the moved outline
+                extra = _feature_points(cur, state["poly"] * scale, limit=30)
+                state["feats"] = np.concatenate([state["feats"], extra])[:40]
+
+    @staticmethod
+    def _make_state(obj, gray, scale):
+        poly = np.array(obj["poly"], dtype=np.float32).reshape(-1, 2)
+        return {"poly": poly, "feats": _feature_points(gray, poly * scale)}
+
+    def set_detection(self, source, frame_id, gray, scale, size, objects, rows, imgsz, det_ms, boosted):
+        with self.lock:
+            if source != self.source:
+                return
+            states = [self._make_state(o, gray, scale) for o in objects]
+            if self.gray is not None and self.frame_id > frame_id and self.gray.shape == gray.shape:
+                # Newer frames were already shown: bring these masks up to date.
+                self._move_states(states, gray, self.gray, scale, size)
+            else:
+                self.gray, self.frame_id, self.scale, self.size = gray, frame_id, scale, size
+            self.meta = [{k: o[k] for k in ("tid", "name", "conf", "color", "box_only")} for o in objects]
+            self.states, self.rows = states, rows
+            self.imgsz, self.det_ms, self.boosted, self.det_time = imgsz, det_ms, boosted, monotonic()
+
+    def advance(self, source, frame_id, gray, scale, size):
+        with self.lock:
+            if source != self.source:
+                self._clear(source)
+            if self.gray is None or self.gray.shape != gray.shape:
+                self.states, self.meta, self.rows = [], [], []
+                self.gray, self.frame_id, self.scale, self.size = gray, frame_id, scale, size
+            elif frame_id > self.frame_id:
+                if self.states:
+                    self._move_states(self.states, self.gray, gray, self.scale, self.size)
+                self.gray, self.frame_id = gray, frame_id
+            return self._output()
+
+    def _output(self):
+        if not self.states or monotonic() - self.det_time > TRACK_MAX_AGE_S:
+            return [], []
+        width, height = self.size
+        objects = []
+        for meta, state in zip(self.meta, self.states):
+            poly = state["poly"]
+            x1, y1 = float(poly[:, 0].min()), float(poly[:, 1].min())
+            x2, y2 = float(poly[:, 0].max()), float(poly[:, 1].max())
+            if meta["box_only"]:
+                outline = [[round(x1), round(y1)], [round(x2), round(y1)],
+                           [round(x2), round(y2)], [round(x1), round(y2)]]
+            else:
+                outline = np.rint(poly).astype(int).tolist()
+            objects.append({**meta, "box": [round(x1), round(y1), round(x2), round(y2)], "poly": outline})
+        return objects, self.rows
+
+
 class DetectorService:
     """Local HTTP endpoint. The browser posts frames straight here, so
     images, video and camera frames never wait for a Streamlit rerun.
@@ -799,12 +938,14 @@ class DetectorService:
                         count = max(1, min(32, int(query.get("t", "2"))))
                         probe = np.zeros((480, 640, 3), dtype=np.uint8)
                         probe[:, :] = (90, 90, 90)
+                        _THREAD_STATE.threads = count
+                        torch.set_num_threads(count)
                         times = []
-                        for _ in range(2):
+                        for _ in range(3):
                             started = monotonic()
-                            predict_objects(yolo, probe, 320, 0.05, thread_count=count)
+                            predict_objects(yolo, probe, 320, 0.05)
                             times.append(round((monotonic() - started) * 1000))
-                        self._send(200, {"ok": True, "threads": count, "first_ms": times[0], "ms": times[-1]})
+                        self._send(200, {"ok": True, "threads": count, "first_ms": times[0], "ms": min(times[1:])})
                     elif parsed.path == "/clientlog":
                         diag_error("browser", query.get("msg", "")[:300])
                         self._send(200, {"ok": True})
@@ -836,7 +977,7 @@ class DetectorService:
         # Warm up the sizes used first so the first real frame is not slowed by model start-up.
         try:
             warm = np.zeros((480, FRAME_MAX_SIDE, 3), dtype=np.uint8)
-            for size in sorted({AUTO_SIZES[0]}):
+            for size in sorted({IMAGE_IMGSZ, AUTO_SIZES[len(AUTO_SIZES) // 2]}):
                 predict_objects(yolo, warm, size, DETECTION_CONF_KEEP)
                 if GENERAL_MODEL is not None:
                     predict_objects(GENERAL_MODEL, warm, size, GENERAL_CONF, 1000)
@@ -856,16 +997,108 @@ class DetectorService:
         self.server.daemon_threads = True
         self.port = self.server.server_address[1]
         Thread(target=self.server.serve_forever, daemon=True).start()
-        TUNING["state"] = "manual"  # Do not compete with live detection at startup.
+        Thread(target=tune_cpu_threads, daemon=True).start()
 
     def register(self, client_id, alert_bus):
         with self.registry_lock:
+            created = client_id not in self.clients
             client = self.clients.setdefault(client_id, {
                 "lock": Lock(), "stabilizer": FrameClassStabilizer(),
+                "state_lock": Lock(), "tracker": MotionTracker(), "trk_last_id": -1,
+                "latest": None, "event": Event(),
                 "gen": 0, "source": "", "stab_source": None, "last_id": -1,
-                "auto_index": 0 if INFERENCE_DEVICE == "cpu" else len(AUTO_SIZES) // 2, "auto_ema": None, "auto_n": 0,
+                "auto_index": len(AUTO_SIZES) // 2, "auto_ema": None, "auto_n": 0,
             })
             client["bus"] = alert_bus
+            if created:
+                Thread(target=self._worker, args=(client,), daemon=True).start()
+
+    def _worker(self, client):
+        """Runs the model on the newest frame the browser sent, again and again."""
+        while True:
+            client["event"].wait()
+            client["event"].clear()
+            with client["state_lock"]:
+                job, client["latest"] = client["latest"], None
+            if job is None:
+                continue
+            try:
+                self._detect_job(client, job)
+            except Exception as error:
+                diag_error("worker", str(error))
+
+    def _detect_job(self, client, job):
+        source, generation, params = job["source"], job["generation"], job["params"]
+        with client["lock"]:
+            if generation < client["gen"] or client["source"] != source:
+                return
+            if client["stab_source"] != source:
+                client["stabilizer"].reset()
+                client["stab_source"] = source
+                client["last_id"] = -1
+            quality = params.get("q", DEFAULT_QUALITY)
+            auto = quality not in QUALITY_IMGSZ
+            imgsz = AUTO_SIZES[client["auto_index"]] if auto else QUALITY_IMGSZ[quality]
+            client["stabilizer"].stale_seconds = 5.0
+            if params.get("s", "normal") == "high":
+                new_conf, keep_conf = SENSITIVE_CONF_NEW, SENSITIVE_CONF_KEEP
+            else:
+                new_conf, keep_conf = DETECTION_CONF_NEW, DETECTION_CONF_KEEP
+            model_frame, boosted = brighten_if_dark(job["frame"])
+            started = monotonic()
+            objects, rows = analyze_stream_frame(
+                model_frame, client["stabilizer"], imgsz=imgsz,
+                min_new_conf=new_conf, keep_conf=keep_conf,
+            )
+            elapsed = monotonic() - started
+            if auto:
+                self._adapt(client, elapsed)
+            if generation < client["gen"]:
+                return
+            _, language = client["bus"].settings()
+            client["bus"].publish_batch(rows, language, interval_s=1.5)
+        client["tracker"].set_detection(
+            source, job["frame_id"], job["gray"], job["scale"], job["size"],
+            objects, rows, int(imgsz), int(elapsed * 1000), bool(boosted))
+
+    def _process_tracked(self, client, params, frame, base, generation, source, frame_id, started):
+        """Live camera and real-time video: answer every frame at once with the latest
+        masks moved along with the picture; the model works on the newest frame meanwhile."""
+        gray, scale = track_gray(frame)
+        size = (int(frame.shape[1]), int(frame.shape[0]))
+        with client["state_lock"]:
+            if generation < client["gen"]:
+                return {**base, "stale": True}
+            if generation > client["gen"]:
+                client["gen"], client["source"] = generation, source
+            if client["source"] != source:
+                client["source"] = source
+            if client.get("trk_source") != source:
+                client["trk_source"] = source
+                client["trk_last_id"] = -1
+                client["tracker"].reset(source)
+            if frame_id <= client["trk_last_id"]:
+                return {**base, "skipped": True}
+            client["trk_last_id"] = frame_id
+            client["latest"] = {
+                "frame": frame, "gray": gray, "scale": scale, "size": size, "frame_id": frame_id,
+                "source": source, "generation": generation, "params": params,
+            }
+        client["event"].set()
+        tracker = client["tracker"]
+        objects, rows = tracker.advance(source, frame_id, gray, scale, size)
+        return {
+            **base,
+            "width": size[0],
+            "height": size[1],
+            "imgsz": int(tracker.imgsz),
+            "ms": int(tracker.det_ms),
+            "low_light": bool(tracker.boosted),
+            "detections": rows,
+            "direction_hint": direction_hint(rows),
+            "objects": objects,
+            "tracked": True,
+        }
 
     def invalidate(self, client_id, source_id):
         """True when this token starts a newer source; older results go stale."""
@@ -912,6 +1145,8 @@ class DetectorService:
         if frame is None:
             raise ValueError("The browser sent an unreadable image frame.")
         frame = resize_stream_frame(frame, max_side=FRAME_MAX_SIDE)
+        if params.get("tr") == "1" and mode in ("video", "camera"):
+            return self._process_tracked(client, params, frame, base, generation, source, frame_id, started)
         with client["lock"]:
             if generation < client["gen"]:
                 return {**base, "stale": True}
@@ -1031,6 +1266,7 @@ CONTROL_HTML = """
   <button id="camera">Start camera</button>
   <button id="alarm">Enable alarms</button>
   <button id="repeat">Say again</button>
+  <button id="guide">Path guidance</button>
   <button id="voice">Enable voice commands</button>
   <label for="language">Alert language</label>
   <select id="language">
@@ -1045,7 +1281,7 @@ CONTROL_CSS = """
 .controls{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
 button,select{min-height:44px;padding:9px 12px;border:0;border-radius:8px;font-size:15px;font-weight:700}
 button{cursor:pointer;color:white;background:#334155}
-#camera{background:#059669}#alarm{background:#b91c1c}#repeat{background:#1d4ed8}
+#camera{background:#059669}#alarm{background:#b91c1c}#repeat{background:#1d4ed8}#guide{background:#7c3aed}
 #status{flex-basis:100%;font-size:13px}
 """
 
@@ -1056,6 +1292,7 @@ export default function(component){
   const camera=parentElement.querySelector('#camera');
   const alarm=parentElement.querySelector('#alarm');
   const repeat=parentElement.querySelector('#repeat');
+  const guide=parentElement.querySelector('#guide');
   const voice=parentElement.querySelector('#voice');
   const language=parentElement.querySelector('#language');
   const status=parentElement.querySelector('#status');
@@ -1152,6 +1389,21 @@ export default function(component){
     cue.onerror=()=>playSequence(current.alert_cues||[],latestMessage);
     cue.play().catch(()=>playSequence(current.alert_cues||[],latestMessage));
   }
+  function sayGuidance(){
+    const current=window.roadHazardCurrentData||{};
+    const recommendation=language.value==='am-ET'
+      ?(current.recommendation_amharic||'አሁን የመንገድ ምልከታ የለም። ቆም ብለው በነጭ አገዳ ወይም በአጋዥ ያረጋግጡ።')
+      :(current.recommendation||'No image-side guidance is available yet. Stop and check the path with a mobility aid or companion.');
+    const directionSignal=(current.recommendation||'').toLowerCase();
+    const cues=[];
+    if(directionSignal.includes('stop'))cues.push('recommendations/stop');
+    for(const side of ['left','center','right']){
+      if(directionSignal.includes(side))cues.push('positions/'+side);
+    }
+    cues.push('recommendations/verify_path');
+    playSequence(cues,recommendation);
+  }
+
   if(data.alert_message){
     lastMessage=data.alert_message;
     window.roadHazardLastMessage=lastMessage;
@@ -1162,125 +1414,68 @@ export default function(component){
   lastSequence=data.alert_sequence||0;
   window.roadHazardLastSequence=lastSequence;
 
-  function setCamera(on){
-    on=Boolean(on);
-    if(cameraOn===on)return;
-    cameraOn=on;
-    camera.textContent=on?'Close camera':'Start camera';
-    cameraSignal(on);
-    setTriggerValue('camera_command',on?'start':'stop');
-    control(on?'camera_started':'camera_stopped',language.value==='am-ET'
-      ?(on?'ካሜራው ተጀምሯል':'ካሜራው ተዘግቷል')
-      :(on?'Camera started':'Camera stopped'));
-  }
-  function setAlarms(on){
-    on=Boolean(on);
-    if(alarmsOn===on)return;
-    alarmsOn=on;
-    alarm.textContent=on?'Disable alarms':'Enable alarms';
-    setTriggerValue('alarm_command',on?'enable':'disable');
-    control(on?'alerts_enabled':'alerts_disabled',language.value==='am-ET'
-      ?(on?'የድምፅ ማስጠንቀቂያ በርቷል':'የድምፅ ማስጠንቀቂያ ጠፍቷል')
-      :(on?'Spoken alarms enabled':'Spoken alarms disabled'));
-  }
-  function setLanguage(value){
-    if(window.roadHazardLastLanguage===value)return;
-    language.value=value;
-    setStateValue('alert_language',value);
-    window.roadHazardLastLanguage=value;
-    control(value==='am-ET'?'language_amharic':'language_english',
-      value==='am-ET'?'ቋንቋው አማርኛ ነው':'Language set to English');
-    if(recognition){
-      recognition.lang=value;
-      status.textContent='Listening in '+(value==='am-ET'?'Amharic':'English');
-      try{recognition.stop();}catch(_){}
-    }
-  }
-  function handleVoice(raw){
-    const text=String(raw).toLowerCase().normalize('NFKC')
-      .replace(/[.,!?።፣፤:;…-]+/g,' ').trim().split(' ').filter(Boolean).join(' ');
-    const padded=' '+text+' ';
-    const has=phrases=>phrases.some(p=>padded.includes(' '+p+' '));
-    const cameraTarget=has(['camera','cam','ካሜራ','ካሜራው','ካሜራውን','ካሜራዬን']);
-    const alarmTarget=has(['alarm','alarms','alert','alerts','sound','ማንቂያ','ማንቂያው',
-      'ማንቂያውን','ማስጠንቀቂያ','ድምፅ','ድምጽ','ድምፁን','ድምጹን']);
-    const on=has(['start','open','begin','bigin','launch','enable','activate','on',
-      'ጀምር','ጀምርልኝ','አስጀምር','ክፈት','ክፈትልኝ','አብራ','አብራልኝ','አንቃ']);
-    const off=has(['close','finish','stop','terminate','shut down','shout down','shutdown',
-      'disable','inactive','off','mute','ዝጋ','ዝጋው','ዝጋልኝ','አቁም','አቋርጥ','ጨርስ','አጥፋ','አጥፋው']);
-    if(has(['change language to amharic','speak amharic','ቋንቋ አማርኛ','አማርኛ ቀይር'])){
-      setLanguage('am-ET');return;
-    }  
-    if(has(['change language to english','speak english','ቋንቋ እንግሊዝኛ','እንግሊዝኛ ቀይር'])){
-      setLanguage('en-US');return;
-    }
-    if(cameraTarget||alarmTarget){
-      if(on===off)return;
-      if(cameraTarget&&!alarmTarget)setCamera(on);
-      else if(alarmTarget&&!cameraTarget)setAlarms(on);
-      return;
-    }
-    if(has(['say again','repeat','repeat that','again','what','say it again',
-      'ድገምልኝ','ድግምልኝ','ደግመህ ንገረኝ','እንደገና በል','ምን አልክ',
-      'አልሰማሁም','አልሰሁም','ምንድን አለ','ወዴት ልሂድ','ንገረኝ'])){
-      repeatLast();
-    }
-  }
-  // Recognition can outlive a Streamlit component render. Always dispatch to
-  // the handlers belonging to the latest render.
-  window.roadHazardVoiceDispatch=handleVoice;
-  camera.onclick=()=>setCamera(!cameraOn);
-  alarm.onclick=()=>setAlarms(!alarmsOn);
+  camera.onclick=()=>{
+    cameraOn=!cameraOn;
+    camera.textContent=cameraOn?'Close camera':'Start camera';
+    cameraSignal(cameraOn);
+    setTriggerValue('camera_command',cameraOn?'start':'stop');
+    control(cameraOn?'camera_started':'camera_stopped',cameraOn?'Camera started':'Camera stopped');
+  };
+  alarm.onclick=()=>{
+    alarmsOn=!alarmsOn;
+    alarm.textContent=alarmsOn?'Disable alarms':'Enable alarms';
+    setTriggerValue('alarm_command',alarmsOn?'enable':'disable');
+    control(alarmsOn?'alerts_enabled':'alerts_disabled',alarmsOn?'Spoken alarms enabled':'Spoken alarms disabled');
+  };
   repeat.onclick=repeatLast;
-  language.onchange=()=>setLanguage(language.value);
-  voice.textContent=recognition?'Disable voice commands':'Enable voice commands';
-  if(recognition)status.textContent='Listening in '+(language.value==='am-ET'?'Amharic':'English');
+  guide.onclick=sayGuidance;
+  language.onchange=()=>{
+    setStateValue('alert_language',language.value);
+    if(recognition){recognition.lang=language.value;recognition.stop();}
+  };
   voice.onclick=()=>{
     const SpeechRecognition=window.SpeechRecognition||window.webkitSpeechRecognition;
     if(!SpeechRecognition){status.textContent='Voice recognition unavailable in this browser';return;}
     if(recognition){
-      const old=recognition;
-      window.roadHazardRecognition=null;recognition=null;
-      old.onend=null;
-      try{old.stop();}catch(_){}
-      status.textContent='Voice commands off';
-      voice.textContent='Enable voice commands';
-      control('voice_commands_disabled',language.value==='am-ET'?'የድምፅ ትዕዛዞች ጠፍተዋል':'Voice commands disabled');
-      return;
+      recognition.onend=null;recognition.stop();recognition=null;
+      window.roadHazardRecognition=null;status.textContent='Voice commands off';
+      voice.textContent='Enable voice commands';control('voice_commands_disabled',language.value==='am-ET'?'የድምፅ ትዕዛዞች ጠፍተዋል':'Voice commands disabled');return;
     }
     recognition=new SpeechRecognition();
-    const active=recognition;
-    active.lang=language.value;
-    active.continuous=true;
-    active.interimResults=false;
-    active.onresult=event=>{
-      for(let i=event.resultIndex;i<event.results.length;i++){
-        if(event.results[i].isFinal)window.roadHazardVoiceDispatch(event.results[i][0].transcript);
+    recognition.lang=language.value;
+    recognition.continuous=true;
+    recognition.interimResults=false;
+    recognition.onresult=event=>{
+      const text=event.results[event.results.length-1][0].transcript.toLowerCase().trim();
+      if(/አማርኛ|amharic/.test(text)){language.value='am-ET';setStateValue('alert_language','am-ET');recognition.lang='am-ET';}
+      else if(/english|እንግሊዝኛ/.test(text)){language.value='en-US';setStateValue('alert_language','en-US');recognition.lang='en-US';}
+      if(/start|begin|journey/.test(text)||/ካሜራ.*ጀምር|ንገረኝ|ጀምርልኝ/.test(text)){
+        cameraOn=true;camera.textContent='Close camera';cameraSignal(true);setTriggerValue('camera_command','start');control('camera_started',language.value==='am-ET'?'ካሜራው ተጀምሯል':'Camera started');
+      }else if(/camera.*(stop|close|end)/.test(text)||/ካሜራ.*(ዝጋ|ጨርስ|አቋርጥ)/.test(text)){
+        cameraOn=false;camera.textContent='Start camera';cameraSignal(false);setTriggerValue('camera_command','stop');control('camera_stopped',language.value==='am-ET'?'ካሜራው ተዘግቷል':'Camera stopped');
+      }else if(/enable.*alarm|alarm on|speak on/.test(text)||/ድምፅ.*ክፈት/.test(text)){
+        alarmsOn=true;alarm.textContent='Disable alarms';setTriggerValue('alarm_command','enable');control('alerts_enabled',language.value==='am-ET'?'ማስጠንቀቂያ ድምፅ በርቷል':'Spoken alarms enabled');
+      }else if(/disable.*alarm|alarm off|mute/.test(text)||/ድምፅ.*ዝጋ/.test(text)){
+        alarmsOn=false;alarm.textContent='Enable alarms';setTriggerValue('alarm_command','disable');control('alerts_disabled',language.value==='am-ET'?'ማስጠንቀቂያ ድምፅ ጠፍቷል':'Spoken alarms disabled');
+      }else if(/recommend|direction|where should i go/.test(text)||/ወዴት ልሂድ/.test(text)){
+        sayGuidance();
+      }else if(/repeat|say again|what/.test(text)||/ምን አልክ|ድግምልኝ|አልሰሁም|ምንድን አለ|ወዴት ልሂድ/.test(text)){
+        repeatLast();setTriggerValue('alarm_command','repeat');
       }
     };
-    active.onerror=event=>{
+    recognition.onerror=event=>{
       status.textContent='Voice error: '+event.error;
-      if(['not-allowed','service-not-allowed','language-not-supported','audio-capture'].includes(event.error)){
-        active.onend=null;
-        window.roadHazardRecognition=null;recognition=null;
+      if(event.error==='not-allowed'||event.error==='service-not-allowed'){
+        recognition.onend=null;window.roadHazardRecognition=null;recognition=null;
         voice.textContent='Enable voice commands';
       }
     };
-    active.onend=()=>{
-      if(window.roadHazardRecognition===active){
-        try{active.start();}catch(_){}
-      }
-    };
-    window.roadHazardRecognition=active;
-    try{
-      active.start();
-      status.textContent='Listening in '+(language.value==='am-ET'?'Amharic':'English');
-      voice.textContent='Disable voice commands';
-      control('voice_commands_enabled',language.value==='am-ET'?'የድምፅ ትዕዛዞች በርተዋል':'Voice commands enabled');
-    }catch(error){
-      window.roadHazardRecognition=null;recognition=null;
-      status.textContent='Voice error: '+error.message;
-    }
+    recognition.onend=()=>{if(window.roadHazardRecognition===recognition){try{recognition.start()}catch(_){}}};
+    window.roadHazardRecognition=recognition;
+    recognition.start();
+    status.textContent='Listening in '+(language.value==='am-ET'?'Amharic':'English');
+    voice.textContent='Disable voice commands';
+    control('voice_commands_enabled',language.value==='am-ET'?'የድምፅ ትዕዛዞች በርተዋል':'Voice commands enabled');
   };
   return ()=>{};
 }
@@ -1644,7 +1839,7 @@ export default function(component){
       if(epoch!==state.epoch||src!==state.sourceId||!blob){finish();return;}
       const quality=qualitySelect.value||'balanced';
       const sens=sensSelect.value==='auto'?(mode==='camera'?'high':'normal'):sensSelect.value;
-      const url=state.apiUrl+'/analyze?cid='+encodeURIComponent(state.clientId)+'&src='+encodeURIComponent(src)+'&id='+id+'&mode='+mode+'&q='+encodeURIComponent(quality)+'&s='+sens;
+      const url=state.apiUrl+'/analyze?cid='+encodeURIComponent(state.clientId)+'&src='+encodeURIComponent(src)+'&id='+id+'&mode='+mode+'&q='+encodeURIComponent(quality)+'&s='+sens+'&tr='+((mode==='camera'||(mode==='video'&&modeSelect.value!=='exact'))?1:0);
       // text/plain keeps this a "simple" CORS request (no preflight per frame).
       fetch(url,{method:'POST',body:blob,headers:{'Content-Type':'text/plain'},signal:controller.signal})
         .then(r=>r.json())
@@ -1790,12 +1985,12 @@ export default function(component){
         const tail=state.atEnd?' · video ended, press Play to replay.':'';
         if(modeSelect.value==='exact'){
           const index=frame.mt==null?frameIndex():Math.floor((frame.mt-state.base)/state.frameDur+1e-6);
-          sayStatus('Frame '+(index+1)+(state.totalFrames?' of '+state.totalFrames:'')+' · '+maskCount+' masks on '+items.length+' detections · '+fps+' frames/s analyzed (size '+res.imgsz+') · every frame is analyzed in order.'+tail);
+          sayStatus('Frame '+(index+1)+(state.totalFrames?' of '+state.totalFrames:'')+' · '+maskCount+' masks on '+items.length+' detections · '+fps+' frames/s analyzed (size '+(res.imgsz||'…')+') · every frame is analyzed in order.'+tail);
         }else{
-          sayStatus((modeSelect.value==='medium'?'Medium (half speed)':'Real time')+' · video '+formatTime(frame.mt)+' · '+maskCount+' masks on '+items.length+' detections · '+fps+' analyzed frames/s (detector '+(res.ms||ms)+' ms, size '+res.imgsz+(res.low_light?', low-light boost':'')+')'+tail);
+          sayStatus((modeSelect.value==='medium'?'Medium (half speed)':'Real time')+' · video '+formatTime(frame.mt)+' · '+maskCount+' masks on '+items.length+' detections · '+fps+' analyzed frames/s (detector '+(res.ms||ms)+' ms, size '+(res.imgsz||'…')+(res.low_light?', low-light boost':'')+')'+tail);
         }
       }else{
-        sayStatus('Live camera: '+maskCount+' masks on '+items.length+' detections · '+fps+' frames/s · about '+ms+' ms behind live · size '+res.imgsz+(res.low_light?' · low-light boost':'')+'.');
+        sayStatus('Live camera: '+maskCount+' masks on '+items.length+' detections · '+fps+' frames/s · about '+ms+' ms behind live · size '+(res.imgsz||'…')+(res.low_light?' · low-light boost':'')+'.');
       }
     }
   }
@@ -2089,6 +2284,9 @@ export default function(component){
   // is always a fresh frame (no growing backlog, no jumping).
   async function runCameraLoop(token){
     const cancelled=()=>state.cameraToken!==token||state.mode!=='camera';
+    const hasRvfc=typeof video.requestVideoFrameCallback==='function';
+    let fresh=true;
+    if(hasRvfc){const onNew=()=>{fresh=true;if(!cancelled())video.requestVideoFrameCallback(onNew);};video.requestVideoFrameCallback(onNew);}
     while(!cancelled()){
       try{
         await whenSlot(MAX_INFLIGHT);
@@ -2096,6 +2294,8 @@ export default function(component){
         const wait=state.backoffUntil-performance.now();
         if(wait>0){await sleep(wait);continue;}
         if(!state.stream||video.readyState<2||!video.videoWidth){await sleep(15);continue;}
+        if(hasRvfc&&!fresh){await sleep(3);continue;}   // same picture as before: wait for a new one
+        fresh=false;
         if(state.pending.size>=1){
           // The detector handles frames one after another. Send the next frame
           // shortly before the current one finishes: the detector stays busy and
@@ -2213,7 +2413,7 @@ export default function(component){
   const timer=window.setInterval(()=>{
     const now=performance.now();
     for(const started of state.pending.values()){
-      if(now-started>50000){
+      if(now-started>20000){
         resetPending();
         sayStatus('A frame response timed out. Continuing with the next frame.');
         break;
