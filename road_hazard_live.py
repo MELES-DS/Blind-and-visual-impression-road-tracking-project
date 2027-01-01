@@ -1,5 +1,5 @@
 import streamlit as st
-uyfgsdjhfgsd
+
 
 st.set_page_config(page_title="Road Hazard Assistant", layout="centered")
 st.title("Road Hazard Assistant")
